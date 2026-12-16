@@ -1,4 +1,5 @@
 tap "dannystewart/apps"
+tap "stablyai/orca"
 # Companion library to apr, the Apache Portable Runtime library
 brew "apr-util"
 # Securely store and access AWS credentials in development environments
@@ -77,10 +78,14 @@ cask "jetbrains-air"
 cask "jetbrains-toolbox"
 # Blocks all Keyboard and TouchBar input
 cask "keyboardcleantool"
+# IDE for orchestrating AI coding agents across terminals and worktrees
+cask "stablyai/orca/orca", trusted: true
 # PHP IDE by JetBrains
 cask "phpstorm"
 # Control your tools with a few keystrokes
 cask "raycast"
+# Terminal multiplexer with persistent sessions
+cask "rex-app"
 # Ruby on Rails IDE
 cask "rubymine"
 # Plugin for AWS CLI to start and end sessions that connect to managed instances
