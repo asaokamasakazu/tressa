@@ -39,6 +39,7 @@ jobs:
           test -L "$HOME/.claude/CLAUDE.md"
           test -L "$HOME/.claude/statusline.sh"
           test -L "$HOME/.config/mise/config.toml"
+          test -L "$HOME/.config/rex/init.lua"
           echo "All symlinks verified"
 
   brewfile-check:

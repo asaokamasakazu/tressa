@@ -28,6 +28,7 @@ tressa/
 │   │   ├── skills/
 │   │   └── statusline.sh  # Status line script
 │   ├── .config/mise/      # mise global tool versions (Node.js / pnpm / yarn)
+│   ├── .config/rex/       # Rex terminal key bindings
 │   ├── .gitconfig         # Git configuration
 │   ├── .gitignore_global  # Global gitignore
 │   ├── .warp/             # Warp terminal settings
