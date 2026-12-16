@@ -43,6 +43,10 @@ effort = data.get('effort', {}).get('level')
 if effort:
     parts.append(f'{DIM}effort{R} {effort}')
 
+style = data.get('output_style', {}).get('name')
+if style:
+    parts.append(f'{DIM}style{R} {style}')
+
 ctx = data.get('context_window', {}).get('used_percentage')
 if ctx is not None:
     parts.append(fmt('ctx', ctx))
@@ -50,5 +54,12 @@ if ctx is not None:
 week = data.get('rate_limits', {}).get('seven_day', {}).get('used_percentage')
 if week is not None:
     parts.append(fmt('7d', week))
+
+worktree = data.get('worktree', {})
+wt_name = worktree.get('name')
+if wt_name:
+    wt_branch = worktree.get('branch')
+    suffix = f' {DIM}({wt_branch}){R}' if wt_branch else ''
+    parts.append(f'{DIM}wt{R} {wt_name}{suffix}')
 
 print(f' {DIM}│{R} '.join(parts), end='')
