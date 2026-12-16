@@ -23,3 +23,5 @@ engines/admin/bbs_admin/Gemfile.lock
 
 # subspace用のdocker-composeファイル
 docker-compose.subspace.yaml
+
+**/.claude/settings.local.json
