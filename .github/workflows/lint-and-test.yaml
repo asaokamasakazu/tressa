@@ -42,6 +42,7 @@ jobs:
           test -L "$HOME/.config/rex/init.lua"
           test -L "$HOME/.config/rex/tree.lua"
           test -x "$HOME/.config/rex/bin/rex-tree"
+          test -x "$HOME/.config/rex/bin/rex-tabs"
           echo "All symlinks verified"
 
   brewfile-check:

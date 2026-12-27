@@ -13,6 +13,7 @@ import re
 import select
 import signal
 import subprocess
+import sys
 import termios
 import time
 import tty
@@ -87,10 +88,17 @@ def paint(segs):
 
 def gits(*commands):
     """git を同時に走らせ、それぞれの出力を返す。失敗したものは None。"""
-    # status と diff は、読むだけでも index をロックして書き戻す。
-    # 隣のペインの git add や commit を失敗させないよう、どちらも止める。
-    quiet = ('git', '--no-optional-locks', '-c', 'diff.autoRefreshIndex=false')
-    procs = [subprocess.Popen(quiet + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for args in commands]
+    base = (
+        'git',
+        # status と diff は、読むだけでも index をロックして書き戻す。
+        # 隣のペインの git add や commit を失敗させないよう、どちらも止める。
+        '--no-optional-locks', '-c', 'diff.autoRefreshIndex=false',
+        # ファイルの状態をスレッドに分けて調べる仕組み。待ち合いで CPU が増えるだけで、速くならない。
+        '-c', 'core.preloadIndex=false',
+        # リポジトリの中に置かれた bare リポジトリの形のディレクトリは、リポジトリとして扱わない。
+        # 扱うと、clone で運ばれてきたその config のコマンドが動く。
+        '-c', 'safe.bareRepository=explicit')
+    procs = [subprocess.Popen(base + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for args in commands]
     outs = [proc.communicate()[0] for proc in procs]
     return [out.decode('utf-8', 'replace') if proc.returncode == 0 else None for proc, out in zip(procs, outs)]
 
@@ -113,21 +121,15 @@ def walk(depth=3, limit=5000):
     return found
 
 
-def scan():
-    """今あるファイルの相対パスの一覧、{差分のあるパス: 'changed' / 'new' / 'untracked' / 'deleted'}、
-    差分全体の (追加した行数, 削除した行数) を返す。"""
-    # どれも他の結果を使わないので、同時に走らせて待ち時間を縮める。
-    tracked, gone, prefix, status, stat = gits(
-        ('ls-files', '-z', '--cached'), ('ls-files', '-z', '--deleted'), ('rev-parse', '--show-prefix'),
-        ('status', '--porcelain', '-z', '--untracked-files=all', '--', '.'),
-        ('diff', '--numstat', '--no-renames', 'HEAD', '--', '.'))
-    if tracked is None:
-        return walk(), {}, None
-    gone = set((gone or '').split('\0'))
-    # git status のパスはリポジトリの先頭からの相対なので、今のディレクトリまでの分を外す。
-    prefix = (prefix or '').rstrip('\n')
+STATUS = ('status', '--porcelain', '-z', '--untracked-files=all', '--', '.')
+NUMSTAT = ('diff', '--numstat', '--no-renames', 'HEAD', '--', '.')
+
+
+def changed(status, prefix=''):
+    """STATUS の出力を {差分のあるパス: 'changed' / 'new' / 'untracked' / 'deleted'} にする。
+    git status のパスはリポジトリの先頭からの相対なので、今のディレクトリまでの分 (prefix) を外す。"""
     states, origins = {}, []
-    entries = iter((status or '').split('\0'))
+    entries = iter(status.split('\0'))
     for entry in entries:
         if not entry:
             continue
@@ -143,6 +145,19 @@ def scan():
     for path in [origin[len(prefix):] for origin in origins if origin.startswith(prefix)] + list(states):
         if not os.path.lexists(path):
             states[path] = 'deleted'
+    return states
+
+
+def scan():
+    """今あるファイルの相対パスの一覧、changed() の返すもの、差分全体の (追加した行数, 削除した行数) を返す。"""
+    # どれも他の結果を使わないので、同時に走らせて待ち時間を縮める。
+    tracked, gone, prefix, status, stat = gits(
+        ('ls-files', '-z', '--cached'), ('ls-files', '-z', '--deleted'), ('rev-parse', '--show-prefix'),
+        STATUS, NUMSTAT)
+    if tracked is None:
+        return walk(), {}, None
+    gone = set((gone or '').split('\0'))
+    states = changed(status or '', (prefix or '').rstrip('\n'))
     # 未追跡のファイルは status から取る。ls-files にも探させると、作業ツリーをもう一度歩くことになる。
     untracked = [path for path, state in states.items() if state == 'untracked']
     paths = [p for p in tracked.split('\0') + untracked if p and p not in gone]
@@ -308,6 +323,26 @@ def overall(states, stat):
     lengths = (length(path, stamp(path)) for path, state in states.items() if state == 'untracked')
     pairs = tally(stat) + [(total, 0) for total in lengths if total is not None]
     return (sum(added for added, _ in pairs), sum(removed for _, removed in pairs)) if pairs else None
+
+
+def totals(root, dirs):
+    """dirs のそれぞれについて、そこを含むリポジトリ全体の「追加 削除 リポジトリの場所」を 1 行ずつ出す。
+    git の管理外と、root の下に無いリポジトリは数えず、場所を空にする。"""
+    root = os.path.join(os.path.realpath(root), '')
+    found = {'': (0, 0)}
+    for top in gits(*[('-C', path, 'rev-parse', '--show-toplevel') for path in dirs]):
+        top = (top or '').rstrip('\n')
+        # 場所を調べるだけなら動かないが、status と diff は、リポジトリの config に書かれたコマンドを動かす。
+        if not top.startswith(root):
+            top = ''
+        try:
+            if top not in found:
+                os.chdir(top)
+                status, stat = gits(STATUS, NUMSTAT)
+                found[top] = overall(changed(status or ''), stat or '') or (0, 0)
+        except OSError:
+            top = ''
+        print('%d\t%d\t%s' % (found[top] + (top,)))
 
 
 def tagged(delta, total=None):
@@ -667,4 +702,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    # --total は、タブ名に出す数字を返す。ツリーと同じ数え方にするため、ここに置く。
+    if sys.argv[1:2] == ['--total']:
+        totals(sys.argv[2], sys.argv[3:])
+    else:
+        main()

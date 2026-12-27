@@ -8,3 +8,6 @@ rex.bind("alt+cmd+right", "client.tab.next")
 
 require("tree")
 rex.bind("cmd+e", "tree")
+
+-- タブ名に差分の合計を出す監視は、設定の中では動かし続けられないので、別のプロセスで起こす。
+rex.exec.start({ os.getenv("HOME") .. "/.config/rex/bin/rex-tabs" }, { detach = true, stdout = false, stderr = false })

@@ -1,0 +1,21 @@
+#!/bin/zsh -l
+# タブ名に差分の合計を出す監視を、1 つだけ動かす。
+# 引数は監視へそのまま渡す。clear=true を付けると、動いている監視を止めてから、足した数字を外す。
+# -l は、rex・git・python3 をターミナルと同じ PATH から探すため。Rex のサーバーの PATH には無い。
+
+script=$HOME/.config/rex/tabs.lua
+state=${TMPDIR:-/tmp/}rex-tabs
+watch=(rex --autostart=false do $script --all)
+
+# Rex の起動中に呼ばれると、まだサーバーに繋がらない。
+for _ in {1..60}; do
+  rex --autostart=false whoami >/dev/null 2>&1 && break
+  sleep 1
+done
+
+# 設定を読み直したら新しいものに入れ替わるよう、先に動いているものを止める。
+# 行頭から照合して、lockf は止めない。lockf だけが止まると、ロックを持たない監視が残る。
+pkill -f "^$watch"
+
+# 設定が続けて読み込まれると、ここまで同時に進むものがある。ロックを取れた 1 つだけが動く。
+exec lockf -kst 10 $state.lock $watch "$@" >>| $state.log 2>&1

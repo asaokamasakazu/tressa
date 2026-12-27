@@ -24,7 +24,7 @@ dotfiles/           # Configuration files to be symlinked
   .Brewfile         # Homebrew packages
   .claude/          # Claude Code settings and statusline script
   .config/mise/     # mise global tool versions (Node.js / pnpm / yarn)
-  .config/rex/      # Rex terminal key bindings and file tree
+  .config/rex/      # Rex terminal key bindings, file tree and diff totals on tab names
   .gitconfig        # Git configuration
   .gitignore_global
   .warp/            # Warp terminal settings
