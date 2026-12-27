@@ -4,8 +4,6 @@
 
 local TERMINAL = "com.superlogical.terminal"
 local TOTAL = os.getenv("HOME") .. "/.config/rex/bin/rex-tree"
--- 数えると、リポジトリの .git/config に書かれたコマンドが動く。clone では運ばれないので、ghq の下だけを数える。
-local TRUSTED = os.getenv("HOME") .. "/Desktop/ghq"
 local SETTLE = 5  -- 動きのあったタブを見直すまでの秒数。
 local SWEEP = 12  -- SETTLE 何回ごとに全部のタブを見直すか。ターミナルの外での編集は、ここで拾う。
 
@@ -56,7 +54,7 @@ end
 -- paths と同じ順に { add, del, top } を返す。数えられなかったら nil。rex.exec はシェルを通さない。
 local function totals(paths)
   if #paths == 0 then return {} end
-  local argv = { TOTAL, "--total", TRUSTED }
+  local argv = { TOTAL, "--total" }
   for _, path in ipairs(paths) do argv[#argv + 1] = path end
   local done = rex.exec(argv, { timeout = 60, stderr = false })
   local rows = {}

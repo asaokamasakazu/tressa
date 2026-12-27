@@ -107,6 +107,19 @@ def git(*args):
     return gits(args)[0]
 
 
+# status と diff は、リポジトリの .git/config に書かれたコマンドを動かす。
+# この config は clone では運ばれないので、ghq が clone したものを置く場所にある .git だけを信頼する。
+TRUSTED = os.path.join(os.path.realpath(os.path.expanduser('~/Desktop/ghq')), '')
+
+
+def trusted(found):
+    """git が読む .git が、TRUSTED の下にあるかどうか。git の管理外では None。
+    found は rev-parse --absolute-git-dir の出力で、1 行目だけを見る。"""
+    if found is None:
+        return None
+    return os.path.realpath(found.split('\n')[0]).startswith(TRUSTED)
+
+
 def walk(depth=3, limit=5000):
     # git 管理外ではホームのような巨大な場所でも固まらないよう、深さと件数を絞る。
     found = []
@@ -325,24 +338,24 @@ def overall(states, stat):
     return (sum(added for added, _ in pairs), sum(removed for _, removed in pairs)) if pairs else None
 
 
-def totals(root, dirs):
+def totals(dirs):
     """dirs のそれぞれについて、そこを含むリポジトリ全体の「追加 削除 リポジトリの場所」を 1 行ずつ出す。
-    git の管理外と、root の下に無いリポジトリは数えず、場所を空にする。"""
-    root = os.path.join(os.path.realpath(root), '')
-    found = {'': (0, 0)}
-    for top in gits(*[('-C', path, 'rev-parse', '--show-toplevel') for path in dirs]):
-        top = (top or '').rstrip('\n')
-        # 場所を調べるだけなら動かないが、status と diff は、リポジトリの config に書かれたコマンドを動かす。
-        if not top.startswith(root):
-            top = ''
-        try:
-            if top not in found:
-                os.chdir(top)
-                status, stat = gits(STATUS, NUMSTAT)
-                found[top] = overall(changed(status or ''), stat or '') or (0, 0)
-        except OSError:
-            top = ''
-        print('%d\t%d\t%s' % (found[top] + (top,)))
+    git の管理外と、信頼しないリポジトリは数えず、場所を空にする。"""
+    found = {}
+    for out in gits(*[('-C', path, 'rev-parse', '--absolute-git-dir', '--show-toplevel') for path in dirs]):
+        gitdir, top = (out or '\n\n').split('\n')[:2]
+        if gitdir not in found:
+            found[gitdir] = None
+            # 確かめた .git を名指しして数える。先頭の場所から探し直すと、別の .git が見つかることがある。
+            pin = ('--git-dir=' + gitdir, '--work-tree=' + top)
+            try:
+                if trusted(out):
+                    os.chdir(top)
+                    status, stat = gits(pin + STATUS, pin + NUMSTAT)
+                    found[gitdir] = overall(changed(status or ''), stat or '') or (0, 0)
+            except OSError:
+                pass
+        print('%d\t%d\t%s' % (found[gitdir] + (top,) if found[gitdir] else (0, 0, '')))
 
 
 def tagged(delta, total=None):
@@ -449,13 +462,15 @@ class Tree:
     def load(self):
         """git の状態から一覧を作り直し、同じ行を選び直す。見えなくなっていたら、見えている親を選ぶ。"""
         path = self.current().path if self.current() else None
-        paths, states, delta = scan()
+        self.git = trusted(git('rev-parse', '--absolute-git-dir'))
+        paths, states, delta = scan() if self.git else (walk(), {}, None)
         if self.diff is None:
             # 差分だけの一覧で始める。差分が無いときは空になるので、全部を出す。
             self.diff = bool(states)
-        self.whole = tagged(delta)
+        # 信頼しないリポジトリでは、色も数字も出ない。差分が無いように見えるので、理由を出す。
+        self.whole = [('差分は ghq の中だけ', DIM)] if self.git is False else tagged(delta)
         # git は無視しているディレクトリの中身を並べないので、一覧が空になる。その理由を出せるようにする。
-        self.ignored = not paths and git('check-ignore', '-q', '.') is not None
+        self.ignored = self.git and not paths and git('check-ignore', '-q', '.') is not None
         # 消したファイルは paths に無いので、差分表示の一覧にだけ出る。
         self.pool = build(states if self.diff else paths, states)
         link(self.pool)
@@ -632,7 +647,7 @@ class Tree:
         limit, room = self.left - 1, right - 2
         prompt, used = fit([(self.name + '/ ', PROMPT), (self.query, '')], limit)
         self.cursor = used + 1
-        gap = limit - used - sum(len(text) for text, _ in self.whole)
+        gap = limit - used - fit(self.whole, limit)[1]
         # 差分全体の合計は、絞り込みの文字に重ならないときだけ、右端に出す。
         if self.whole and gap > 0:
             prompt = prompt + [(' ' * gap, '')] + self.whole
@@ -649,7 +664,7 @@ class Tree:
         if self.ignored:
             column.append([('  git が無視している場所です', DIM)])
         elif self.diff and not self.pool:
-            column.append([('  差分はありません', DIM)])
+            column.append([('  ghq の外では、差分を調べません' if self.git is False else '  差分はありません', DIM)])
         out = []
         for y in range(lines):
             segs, used = fit(column[y] if y < len(column) else [], limit)
@@ -704,6 +719,6 @@ def main():
 if __name__ == '__main__':
     # --total は、タブ名に出す数字を返す。ツリーと同じ数え方にするため、ここに置く。
     if sys.argv[1:2] == ['--total']:
-        totals(sys.argv[2], sys.argv[3:])
+        totals(sys.argv[2:])
     else:
         main()
