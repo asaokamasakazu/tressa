@@ -36,6 +36,15 @@ local function foreground(block_id)
   return proc and proc.foreground or {}
 end
 
+-- 確認待ちの Claude Code は、届いた文字をキー操作として受け取る。パスの中の数字で、選択肢が選ばれてしまう。
+local function blocked(block_id)
+  local status = ok(rex.block.call(TERMINAL, "program_status", { block_id = block_id }))
+  for _, record in ipairs(status.records) do
+    if record.state == "blocked" then return true end
+  end
+  return false
+end
+
 local function shell(label, command, cwd)
   return rex.layout.block{ flavor = TERMINAL .. ".shell", label = label, options = { command = command, cwd = cwd } }
 end
@@ -99,6 +108,7 @@ local function send(ctx, args)
     for _, block in ipairs(layer.blocks) do
       local fg = block.creator_name == TERMINAL and foreground(block.block_id) or {}
       if fg.name == "claude" then
+        if blocked(block.block_id) then error("Claude Code が確認待ちです", 0) end
         local path = fg.cwd == args.dir and args.send or args.dir .. "/" .. args.send
         -- 改行や esc を含む名前は、Claude Code の入力欄でキー操作として働いてしまう。
         if path:find("%c") then error("制御文字を含むパスは渡せません", 0) end
