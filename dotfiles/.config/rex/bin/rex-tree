@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""Rex のファイルツリー。
+
+fzf の一覧は、端までスクロールしきったあともホイールで選択が動いてしまう。
+そのため一覧は自前で描き、絞り込みの順位付けだけを fzf に任せる。
+"""
+import bisect
+import functools
+import itertools
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import termios
+import time
+import tty
+import unicodedata
+from types import SimpleNamespace
+
+CHUNK = 1 << 16
+LINE_BYTES = 1024  # 1 行のうち、画面に出しうる先頭の分。
+FLOAT = bool(os.environ.get('REX_TREE_FLOAT'))
+BLOCK = os.environ.get('REX_BLOCK', '')
+
+PROMPT, BORDER, HELP = '1;38;5;110', '38;5;59', '38;5;109'
+GUTTER, POINTER, TOTAL = '38;5;236', '38;5;161;48;5;236', '7;38;5;144'
+DIM, MATCH, ERROR = '2', '33', '31'
+ADDED, REMOVED = '32', '31'
+CURRENT_FG, CURRENT_BG = '38;5;254', '48;5;236'
+STATE = {'changed': '34', 'new': '32', 'untracked': '32', 'deleted': '31'}
+DIFF = {'@': '36', '+': ADDED, '-': REMOVED}
+
+CONTROL = dict.fromkeys(list(range(0x20)) + list(range(0x7f, 0xa0)))
+CSI = re.compile(rb'\x1b\[([<?]?)([0-9;]*)([@-~])')
+KEYS = {3: 'quit', 4: 'diff', 8: 'backspace', 9: 'tab', 10: 'enter', 13: 'enter', 14: 'down',
+        16: 'up', 18: 'reload', 21: 'clear', 127: 'backspace'}
+CSI_KEYS = {'A': 'up', 'B': 'down', 'C': 'right', 'D': 'left', '1;2A': 'preview-up', '1;2B': 'preview-down',
+            '5~': 'page-up', '6~': 'page-down'}
+
+
+@functools.lru_cache(maxsize=None)
+def width(ch):
+    if unicodedata.category(ch) in ('Mn', 'Me', 'Cf', 'Cc'):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in 'WF' else 1
+
+
+def expand(line):
+    if '\t' not in line:
+        return line
+    out, col = [], 0
+    for ch in line:
+        if ch == '\t':
+            ch = ' ' * (8 - col % 8)
+            col += len(ch)
+        else:
+            col += width(ch)
+        out.append(ch)
+    return ''.join(out)
+
+
+def fit(segs, limit, mark='··'):
+    """(幅 limit に収めた segs, 使った幅) を返す。seg は (文字列, SGR)。"""
+    total = sum(width(ch) for text, _ in segs for ch in text)
+    if total <= limit:
+        return segs, total
+    mark = mark[:max(0, limit)]
+    out, used = [], 0
+    for text, sgr in segs:
+        kept = ''
+        for ch in text:
+            if used + width(ch) > limit - len(mark):
+                return out + [(kept, sgr), (mark, DIM)], used + len(mark)
+            kept += ch
+            used += width(ch)
+        out.append((kept, sgr))
+    return out, used
+
+
+def paint(segs):
+    # 名前や中身に含まれる制御文字が、端末への命令として働かないよう、出す直前に落とす。
+    segs = [(text.translate(CONTROL), sgr) for text, sgr in segs]
+    return ''.join('\x1b[%sm%s\x1b[0m' % (sgr, text) if sgr else text for text, sgr in segs)
+
+
+def gits(*commands):
+    """git を同時に走らせ、それぞれの出力を返す。失敗したものは None。"""
+    # status と diff は、読むだけでも index をロックして書き戻す。
+    # 隣のペインの git add や commit を失敗させないよう、どちらも止める。
+    quiet = ('git', '--no-optional-locks', '-c', 'diff.autoRefreshIndex=false')
+    procs = [subprocess.Popen(quiet + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for args in commands]
+    outs = [proc.communicate()[0] for proc in procs]
+    return [out.decode('utf-8', 'replace') if proc.returncode == 0 else None for proc, out in zip(procs, outs)]
+
+
+def git(*args):
+    return gits(args)[0]
+
+
+def walk(depth=3, limit=5000):
+    # git 管理外ではホームのような巨大な場所でも固まらないよう、深さと件数を絞る。
+    found = []
+    for root, dirs, files in os.walk('.'):
+        rel = root[2:]  # os.path.relpath は、今のディレクトリが消えていると失敗する。
+        level = rel.count(os.sep) + 1 if rel else 0
+        dirs[:] = [] if level >= depth - 1 else [d for d in dirs if d not in ('.git', 'node_modules')]
+        for name in files:
+            found.append(os.path.join(rel, name))
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def scan():
+    """今あるファイルの相対パスの一覧、{差分のあるパス: 'changed' / 'new' / 'untracked' / 'deleted'}、
+    差分全体の (追加した行数, 削除した行数) を返す。"""
+    # どれも他の結果を使わないので、同時に走らせて待ち時間を縮める。
+    tracked, gone, prefix, status, stat = gits(
+        ('ls-files', '-z', '--cached'), ('ls-files', '-z', '--deleted'), ('rev-parse', '--show-prefix'),
+        ('status', '--porcelain', '-z', '--untracked-files=all', '--', '.'),
+        ('diff', '--numstat', '--no-renames', 'HEAD', '--', '.'))
+    if tracked is None:
+        return walk(), {}, None
+    gone = set((gone or '').split('\0'))
+    # git status のパスはリポジトリの先頭からの相対なので、今のディレクトリまでの分を外す。
+    prefix = (prefix or '').rstrip('\n')
+    states, origins = {}, []
+    entries = iter((status or '').split('\0'))
+    for entry in entries:
+        if not entry:
+            continue
+        code, path = entry[:2], entry[3:]
+        if 'R' in code or 'C' in code:
+            origins.append(next(entries, ''))  # 元のパスが、状態なしで続く。
+        if code[1] == 'D' and code[0] in 'ARC':
+            continue  # HEAD にも作業ツリーにも無いので、差分にならない。
+        if path.startswith(prefix):
+            # まだコミットに入っていないファイルは、git add 済みでも新規として扱う。
+            states[path[len(prefix):]] = 'untracked' if code == '??' else 'new' if 'A' in code else 'changed'
+    # 作業ツリーに無いパスは、消したファイル。リネーム元もここに入る。
+    for path in [origin[len(prefix):] for origin in origins if origin.startswith(prefix)] + list(states):
+        if not os.path.lexists(path):
+            states[path] = 'deleted'
+    # 未追跡のファイルは status から取る。ls-files にも探させると、作業ツリーをもう一度歩くことになる。
+    untracked = [path for path, state in states.items() if state == 'untracked']
+    paths = [p for p in tracked.split('\0') + untracked if p and p not in gone]
+    return paths, states, overall(states, stat or '')
+
+
+def parents(path):
+    """path を含むディレクトリを、浅い順に並べる。"""
+    return list(itertools.accumulate(part + '/' for part in path.split('/')[:-1]))
+
+
+def build(paths, states):
+    nodes, dirs = [], {}
+    for path in sorted(set(paths), key=lambda p: p.encode('utf-8', 'replace')):
+        parts, folders = path.split('/'), parents(path)
+        for k, folder in enumerate(folders):
+            if folder not in dirs:
+                dirs[folder] = SimpleNamespace(path=folder, name=parts[k] + '/', depth=k, dir=True, state=None)
+                nodes.append(dirs[folder])
+        # 末尾が / のパスは、git が中身を並べない入れ子のリポジトリ。ディレクトリの行だけにする。
+        if parts[-1]:
+            nodes.append(SimpleNamespace(path=path, name=parts[-1], depth=len(folders), dir=False,
+                                         state=states.get(path)))
+        if states.get(path):
+            for folder in folders:
+                dirs[folder].state = 'changed'
+    return nodes
+
+
+def link(nodes):
+    """枝の線を引くために、各行が兄弟の最後かどうかと、親までの縦線を求める。"""
+    seen = set()
+    for node in reversed(nodes):
+        node.last = node.depth not in seen
+        seen = {d for d in seen if d < node.depth} | {node.depth}
+    last_at = {}
+    for node in nodes:
+        node.trunk = ''.join('    ' if last_at.get(k) else '│   ' for k in range(node.depth))
+        last_at[node.depth] = node.last
+
+
+def ranked(nodes, query):
+    by_path = {node.path: node for node in nodes}
+    try:
+        done = subprocess.run(['fzf', '--filter', query, '--scheme=path'], input='\n'.join(by_path),
+                              capture_output=True, text=True)
+        paths = done.stdout.split('\n')
+    except OSError:
+        paths = [p for p in by_path if query.lower() in p.lower()]
+    return [by_path[p] for p in paths if p in by_path]
+
+
+def hits(text, query):
+    """強調する文字の位置。順位付けは fzf がするので、ここは見た目だけ。"""
+    low, needle = text.lower(), query.lower().replace(' ', '')
+    start = low.find(needle)
+    if start >= 0:
+        return set(range(start, start + len(needle)))
+    found, at = set(), 0
+    for ch in needle:
+        at = low.find(ch, at)
+        if at < 0:
+            return set()
+        found.add(at)
+        at += 1
+    return found
+
+
+class Text:
+    """テキストファイルの行を、番号で引く。
+
+    大きなファイルでも最後まで見られるように、中身は持たない。
+    ブロックごとの改行の数だけを覚えておき、画面に出す行だけをその都度読む。
+    """
+
+    def __init__(self, path):
+        self.path, self.total, self.note = path, None, None  # total は全体の行数。読めないものは None。
+        self.marks = [0]  # marks[i] は、i 番目のブロックより前にある改行の数。
+        tail = b''
+        try:
+            # FIFO などは、開くと書き手が現れるまで戻ってこない。
+            if not os.path.isfile(path):
+                raise OSError
+            with open(path, 'rb') as file:
+                for chunk in iter(lambda: file.read(CHUNK), b''):
+                    if not tail and b'\0' in chunk[:8192]:
+                        self.note = 'バイナリファイル'
+                        return
+                    self.marks.append(self.marks[-1] + chunk.count(b'\n'))
+                    tail = chunk
+        except OSError:
+            self.note = 'ファイルを読めません'
+            return
+        self.total = self.marks[-1] + (1 if tail and not tail.endswith(b'\n') else 0)
+
+    def lines(self, start, count):
+        """start 行目 (0 始まり) から最大 count 行を返す。"""
+        count = min(count, self.total - start)
+        if count <= 0:
+            return []
+        # start 行目は、先頭から start 個目の改行の直後に始まる。その改行があるブロックから読む。
+        at = max(0, bisect.bisect_right(self.marks, start - 1) - 1)
+        try:
+            with open(self.path, 'rb') as file:
+                file.seek(at * CHUNK)
+                lines = file.read(CHUNK).split(b'\n')[start - self.marks[at]:]
+                # 最後の要素は、続きをまだ読めていないかもしれない行。
+                while lines and (len(lines) < count or len(lines) == count and len(lines[-1]) < LINE_BYTES):
+                    more = file.read(CHUNK).split(b'\n')
+                    if more == [b'']:
+                        break
+                    lines[-1] = (lines[-1] + more[0])[:LINE_BYTES]
+                    lines += more[1:]
+        except OSError:
+            return []
+        return [line[:LINE_BYTES].decode('utf-8', 'replace') for line in lines[:count]]
+
+    def rows(self, start, count):
+        digits = max(4, len(str(self.total)))
+        return [[('%*d' % (digits, start + n + 1), DIM), ('  ' + expand(line), '')]
+                for n, line in enumerate(self.lines(start, count))]
+
+    def added(self, start, count):
+        return [[(expand('+' + line), ADDED)] for line in self.lines(start, count)]
+
+
+def static(lines, total=None, delta=None):
+    """(文字列, SGR) の行をそのまま持つプレビュー。"""
+    def rows(start, count):
+        # 行が多くても選んだときに待たせないよう、タブを埋めるのは画面に出す行だけにする。
+        return [[(expand(text), sgr)] for text, sgr in lines[start:start + count]]
+    return SimpleNamespace(size=len(lines), rows=rows, total=total, delta=delta)
+
+
+def stamp(path):
+    """ファイルが書き換わったことに気づくための印。"""
+    try:
+        info = os.stat(path)
+        return info.st_size, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def tally(stat):
+    """git diff --numstat の出力を、ファイルごとの (追加した行数, 削除した行数) にする。バイナリのように数えられないものは除く。"""
+    pairs = []
+    for line in stat.split('\n'):
+        counts = line.split('\t')[:2]
+        if len(counts) == 2 and counts[0].isdigit():
+            pairs.append((int(counts[0]), int(counts[1])))
+    return pairs
+
+
+@functools.lru_cache(maxsize=None)
+def length(path, stamp):
+    """stamp を受け取るのは、書き換わったファイルだけを数え直すため。"""
+    return Text(path).total
+
+
+def overall(states, stat):
+    """差分全体の (追加した行数, 削除した行数)。数えられるものがなければ None。stat は git diff --numstat の出力。"""
+    # 未追跡のファイルは、ファイルごとの数字と同じく、全部の行を追加として数える。
+    lengths = (length(path, stamp(path)) for path, state in states.items() if state == 'untracked')
+    pairs = tally(stat) + [(total, 0) for total in lengths if total is not None]
+    return (sum(added for added, _ in pairs), sum(removed for _, removed in pairs)) if pairs else None
+
+
+def tagged(delta, total=None):
+    """+追加 -削除 と行数を、空白で区切って並べる。"""
+    tags = [('+%d' % delta[0], ADDED), ('-%d' % delta[1], REMOVED)] if delta else []
+    if total is not None:
+        tags.append(('%d行' % total, TOTAL))
+    return [seg for tag in tags for seg in ((' ', ''), tag)][1:]
+
+
+def colored(diff):
+    """git diff の出力を、(行, SGR) の一覧にする。"""
+    lines, header = [], False
+    for line in diff.split('\n')[:-1]:
+        # ファイルごとの見出しは、diff --git から最初の @@ の手前まで。
+        # その外では、--- や +++ で始まる行も、削除や追加の行として扱う。
+        if line.startswith('diff --git'):
+            header = True
+        elif line.startswith('@@'):
+            header = False
+        lines.append((line[:LINE_BYTES], '1' if header else DIFF.get(line[:1], '')))
+    return lines
+
+
+def read(node):
+    """右に出すもの。rows(先頭, 行数) が行を返す。total は行数、delta は (追加, 削除) の行数。"""
+    if node is None or node.dir:
+        return static([])
+    text = Text(node.path)
+    rows, delta = text.rows, None
+    if node.state == 'untracked':
+        # 未追跡のファイルは git diff に出ないので、全部の行を追加として出し、数える。
+        rows, delta = text.added, (text.total, 0)
+    elif node.state:
+        # 数字と差分を、git を1回だけ呼んで取る。この2つは、空行で区切られて出る。
+        both = git('diff', '--no-color', '--no-renames', '--numstat', '-p', 'HEAD', '--', node.path) or ''
+        stat, _, changes = both.partition('\n\n')
+        delta = next(iter(tally(stat)), None)
+        if changes:
+            # 差分を出している間も、行数はファイル自体のものを出す。
+            return static(colored(changes), text.total, delta)
+    if text.note:
+        return static([(text.note, DIM)])
+    return SimpleNamespace(size=text.total, rows=rows, total=text.total, delta=delta)
+
+
+def parse(buf):
+    """(イベントの一覧, まだ途中の残り) を返す。"""
+    events, i = [], 0
+    while i < len(buf):
+        byte = buf[i]
+        if byte == 0x1b:
+            if len(buf) - i < 2:
+                break
+            match = CSI.match(buf, i)
+            if match:
+                kind, params, final = (part.decode() for part in match.groups())
+                if kind == '<' and final in 'Mm':
+                    button, x, y = (int(n) for n in params.split(';'))
+                    # トラックパッドは縦に動かしている間も、横方向のホイールを細かく送ってくる。
+                    # これを縦として扱うと、端までスクロールしたあとに表示が小刻みに揺れる。
+                    wheel = button & ~28  # shift・alt・ctrl を押していても同じに扱う。
+                    if wheel in (64, 65):
+                        events.append(('wheel', (1 if wheel == 65 else -1, x)))
+                    elif final == 'M' and button & 35 == 0:
+                        events.append(('press', (x, y)))
+                elif params + final in CSI_KEYS:
+                    events.append(('key', CSI_KEYS[params + final]))
+                i = match.end()
+            elif buf[i + 1] == 0x5b and len(buf) - i < 32:
+                break
+            else:
+                i += 2
+        elif byte in KEYS:
+            events.append(('key', KEYS[byte]))
+            i += 1
+        elif byte < 0x20:
+            i += 1
+        else:
+            size = 1 if byte < 0x80 else 2 if byte < 0xe0 else 3 if byte < 0xf0 else 4
+            if len(buf) - i < size:
+                break
+            char = buf[i:i + size].decode('utf-8', 'replace')
+            # 貼り付けで文字の数だけ fzf を起動しないよう、続けて届いた文字はまとめる。
+            if events and events[-1][0] == 'char':
+                events[-1] = ('char', events[-1][1] + char)
+            else:
+                events.append(('char', char))
+            i += size
+    return events, buf[i:]
+
+
+class Tree:
+    def __init__(self):
+        self.dir = os.getcwd()  # あとでこのディレクトリが消えても、同じ値を使う。
+        self.name = os.path.basename(self.dir)
+        self.query, self.sel, self.top, self.pv = '', 0, 0, 0
+        self.diff, self.error, self.click = None, None, (0, -1)  # diff は最初の読み込みで決める。
+        self.height, self.left, self.cursor = 1, 1, 1
+        self.opened = {}  # 手で開閉したディレクトリだけを覚える。
+        self.rows, self.painted = [], None
+        self.load()
+
+    def load(self):
+        """git の状態から一覧を作り直し、同じ行を選び直す。見えなくなっていたら、見えている親を選ぶ。"""
+        path = self.current().path if self.current() else None
+        paths, states, delta = scan()
+        if self.diff is None:
+            # 差分だけの一覧で始める。差分が無いときは空になるので、全部を出す。
+            self.diff = bool(states)
+        self.whole = tagged(delta)
+        # git は無視しているディレクトリの中身を並べないので、一覧が空になる。その理由を出せるようにする。
+        self.ignored = not paths and git('check-ignore', '-q', '.') is not None
+        # 消したファイルは paths に無いので、差分表示の一覧にだけ出る。
+        self.pool = build(states if self.diff else paths, states)
+        link(self.pool)
+        self.shown = (None, None)
+        self.rows = self.listed()
+        index = {node.path: at for at, node in enumerate(self.rows)}
+        while path and path not in index:
+            path = path.rstrip('/').rpartition('/')[0]
+            path = path and path + '/'
+        self.sel = index.get(path, min(self.sel, max(0, len(self.rows) - 1)))
+
+    def is_open(self, node):
+        # 手で開閉していないディレクトリは、変更のあるファイルを含むときだけ開く。
+        return self.opened.get(node.path, node.state is not None)
+
+    def listed(self):
+        if self.query:
+            return ranked(self.pool, self.query)
+        rows, closed = [], None
+        for node in self.pool:
+            if closed is not None and node.depth > closed:
+                continue
+            closed = None if not node.dir or self.is_open(node) else node.depth
+            rows.append(node)
+        return rows
+
+    def toggle(self, node):
+        self.opened[node.path] = not self.is_open(node)
+        self.rows = self.listed()
+
+    def reveal(self, node):
+        for folder in parents(node.path):
+            self.opened[folder] = True
+        self.search('')
+        self.sel = self.rows.index(node)
+
+    def current(self):
+        return self.rows[self.sel] if self.sel < len(self.rows) else None
+
+    def search(self, query):
+        self.query, self.sel, self.top, self.pv = query, 0, 0, 0
+        self.rows = self.listed()
+
+    def select(self, index):
+        index = max(0, min(index, len(self.rows) - 1))
+        if index != self.sel:
+            self.sel, self.pv = index, 0
+
+    def scroll(self, delta):
+        self.top = max(0, min(self.top + delta, len(self.rows) - self.height))
+        # 選択は同じ行に留め、見切れるときだけ画面の端に付いてこさせる。
+        self.select(max(self.top, min(self.sel, self.top + self.height - 1)))
+
+    def act(self, **args):
+        path = args.get('open') or args.get('send')
+        if path and not os.path.lexists(path):
+            self.error = 'このファイルはもうありません'
+            return
+        args['dir'] = self.dir
+        done = subprocess.run(['rex', 'do', 'tree', '-b', BLOCK, '--args', json.dumps(args)],
+                              capture_output=True, text=True)
+        self.error = done.stderr.strip().split('\n')[0].removeprefix('Error: ') if done.returncode else None
+
+    def enter(self):
+        node = self.current()
+        if node is None:
+            return
+        if not node.dir:
+            self.act(open=node.path)
+        elif self.query:
+            self.reveal(node)
+        else:
+            self.toggle(node)
+
+    def on(self, event):
+        """終了するときだけ False を返す。"""
+        self.error = None
+        kind, key = event
+        node = self.current()
+        if kind == 'char':
+            self.search(self.query + key)
+        elif kind == 'wheel':
+            delta, x = key
+            if x > self.left:
+                self.pv += delta
+            else:
+                self.scroll(delta)
+        elif kind == 'press':
+            self.press(*key)
+        elif key == 'quit':
+            return False
+        elif key == 'escape':
+            if self.query:
+                self.search('')
+            elif not FLOAT:
+                return False  # 手で起動したツリーには隠れる先がない。
+            else:
+                self.act()
+        elif key == 'enter':
+            self.enter()
+        elif key == 'tab' and node:
+            self.act(send=node.path)
+        elif key == 'diff':
+            self.diff, self.pv = not self.diff, 0
+            self.load()  # 出したままの間に変わったファイルも拾う。
+        elif key == 'reload':
+            self.load()
+        elif key == 'clear':
+            self.search('')
+        elif key == 'backspace':
+            self.search(self.query[:-1])
+        elif key in ('up', 'down'):
+            self.select(self.sel + (-1 if key == 'up' else 1))
+        elif key in ('left', 'right') and node and not self.query:
+            if node.dir and self.is_open(node) != (key == 'right'):
+                self.toggle(node)
+            elif key == 'left':
+                # 閉じるものがない行では、親のディレクトリへ移る。
+                above = range(self.sel - 1, -1, -1)
+                self.select(next((at for at in above if self.rows[at].depth < node.depth), self.sel))
+        elif key in ('page-up', 'page-down'):
+            self.select(self.sel + (-self.height if key == 'page-up' else self.height))
+        elif key in ('preview-up', 'preview-down'):
+            self.pv += -1 if key == 'preview-up' else 1
+        return True
+
+    def press(self, x, y):
+        index = self.top + y - 4
+        if x > self.left or y <= 3 or index >= len(self.rows):
+            return
+        self.select(index)
+        clicked_at, clicked = self.click
+        self.click = (time.time(), index)
+        if self.rows[index].dir and not self.query:
+            self.toggle(self.rows[index])
+        elif clicked == index and time.time() - clicked_at < 0.4:
+            self.enter()
+
+    def preview(self):
+        node = self.current()
+        key = (node.path, stamp(node.path)) if node else ()
+        if self.shown[0] != key:
+            self.shown = (key, read(node))
+        return self.shown[1]
+
+    def help(self):
+        if self.error:
+            return [('  ' + self.error, ERROR)]
+        return [('  enter 開く · tab @で渡す · ', HELP), ('ctrl-d 差分', HELP + (';7' if self.diff else '')),
+                (' · esc 隠す', HELP)]
+
+    def row(self, node, current):
+        name = STATE.get(node.state, CURRENT_FG if current else '')
+        name = '1;' + name if current else name
+        if self.query:
+            marked = hits(node.path, self.query)
+            segs = [(ch, MATCH if at in marked else name) for at, ch in enumerate(node.path)]
+        else:
+            twig = '── ' if not node.dir else '─▾ ' if self.is_open(node) else '─▸ '
+            segs = [(node.trunk + ('└' if node.last else '├') + twig, DIM), (node.name, name)]
+        if current:
+            segs = [(text, sgr + ';' + CURRENT_BG if sgr else CURRENT_BG) for text, sgr in segs]
+        return segs
+
+    def frame(self):
+        cols, lines = os.get_terminal_size()
+        right = cols * 6 // 10
+        self.left, self.height = cols - right, max(1, lines - 3)
+        self.top = max(0, min(self.top, len(self.rows) - self.height))
+        self.top = min(self.sel, max(self.top, self.sel - self.height + 1))
+        shown = self.preview()
+        self.pv = max(0, min(self.pv, shown.size - lines))
+        preview = shown.rows(self.pv, lines)
+        limit, room = self.left - 1, right - 2
+        prompt, used = fit([(self.name + '/ ', PROMPT), (self.query, '')], limit)
+        self.cursor = used + 1
+        gap = limit - used - sum(len(text) for text, _ in self.whole)
+        # 差分全体の合計は、絞り込みの文字に重ならないときだけ、右端に出す。
+        if self.whole and gap > 0:
+            prompt = prompt + [(' ' * gap, '')] + self.whole
+        tags = tagged(shown.delta, shown.total)
+        if tags:
+            tag, size = fit(tags, room)
+            body, taken = fit(preview[0] if preview else [], room - size - 1, '')
+            preview[:1] = [body + [(' ' * (room - size - taken), '')] + tag]
+        column = [prompt, [('─' * limit, BORDER)], self.help()]
+        for index in range(self.top, min(len(self.rows), self.top + self.height)):
+            current = index == self.sel
+            mark = [('▌', POINTER), (' ', CURRENT_BG)] if current else [('▌', GUTTER), (' ', '')]
+            column.append(mark + self.row(self.rows[index], current))
+        if self.ignored:
+            column.append([('  git が無視している場所です', DIM)])
+        elif self.diff and not self.pool:
+            column.append([('  差分はありません', DIM)])
+        out = []
+        for y in range(lines):
+            segs, used = fit(column[y] if y < len(column) else [], limit)
+            text = paint(fit(preview[y] if y < len(preview) else [], room, '')[0])
+            # 右端の列まで書いたあとに行末を消すと、最後の文字まで消える。先に消してから書く。
+            out.append(paint(segs) + ' ' * (self.left - used) + paint([('│', BORDER)]) + ' \x1b[K' + text)
+        return out
+
+    def draw(self):
+        screen = '\x1b[?2026h\x1b[H' + '\r\n'.join(self.frame())
+        screen += '\x1b[1;%dH\x1b[?2026l' % self.cursor
+        if screen == self.painted:
+            return  # 端でのホイールのように、何も変わらない操作では描き直さない。
+        self.painted = screen
+        data = screen.encode('utf-8', 'replace')
+        while data:
+            data = data[os.write(1, data):]
+
+
+def main():
+    tree = Tree()
+    # 画面の大きさが変わったら select を起こして描き直す。
+    wake, notify = os.pipe()
+    os.set_blocking(notify, False)
+    signal.set_wakeup_fd(notify)
+    signal.signal(signal.SIGWINCH, lambda *_: None)
+    saved = termios.tcgetattr(0)
+    try:
+        tty.setraw(0)
+        os.write(1, b'\x1b[?1049h\x1b[?1000h\x1b[?1006h')
+        pending, alive = b'', True
+        while alive:
+            tree.draw()
+            # esc 単体は、続きが来ないことで矢印キーなどの先頭の esc と見分ける。
+            ready = select.select([0, wake], [], [], 0.05 if pending == b'\x1b' else None)[0]
+            if wake in ready:
+                os.read(wake, 64)
+                tree.painted = None  # 大きさが変わると画面が崩れるので、同じ内容でも描き直す。
+            if 0 in ready:
+                events, pending = parse(pending + os.read(0, 4096))
+            elif not ready:
+                events, pending = [('key', 'escape')], b''
+            else:
+                events = []
+            for event in events:
+                alive = alive and tree.on(event)
+    finally:
+        os.write(1, b'\x1b[?1006l\x1b[?1000l\x1b[?1049l')
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+
+
+if __name__ == '__main__':
+    main()

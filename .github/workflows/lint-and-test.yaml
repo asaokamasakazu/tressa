@@ -40,6 +40,8 @@ jobs:
           test -L "$HOME/.claude/statusline.sh"
           test -L "$HOME/.config/mise/config.toml"
           test -L "$HOME/.config/rex/init.lua"
+          test -L "$HOME/.config/rex/tree.lua"
+          test -x "$HOME/.config/rex/bin/rex-tree"
           echo "All symlinks verified"
 
   brewfile-check:

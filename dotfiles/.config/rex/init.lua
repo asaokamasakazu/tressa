@@ -5,3 +5,6 @@
 -- どちらも Rex のデフォルト (左右のペインへのフォーカス移動) を置き換える。
 rex.bind("alt+cmd+left", "client.tab.previous")
 rex.bind("alt+cmd+right", "client.tab.next")
+
+require("tree")
+rex.bind("cmd+e", "tree")
