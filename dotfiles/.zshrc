@@ -81,3 +81,6 @@ gcloud() {
   fi
   command gcloud "$@"
 }
+
+# Atuin: ↑ / Ctrl+R で履歴の一覧を開き、実行したコマンドを記録する
+eval "$(atuin init zsh)"

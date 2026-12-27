@@ -2,6 +2,8 @@ tap "dannystewart/apps"
 tap "stablyai/orca"
 # Companion library to apr, the Apache Portable Runtime library
 brew "apr-util"
+# Improved shell history for zsh, bash, fish and nushell
+brew "atuin"
 # Securely store and access AWS credentials in development environments
 brew "aws-vault"
 # Official Amazon AWS command-line interface
