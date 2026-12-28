@@ -1,10 +1,12 @@
 #!/bin/zsh -l
 # タブ名に差分の合計を出す監視を、1 つだけ動かす。
-# 引数は監視へそのまま渡す。clear=true を付けると、動いている監視を止めてから、足した数字を外す。
+# 引数は監視へそのまま渡す。clear=true を付けると、動いている監視を止めてから、タブ名を元に戻す。
 # -l は、rex・git・python3 をターミナルと同じ PATH から探すため。Rex のサーバーの PATH には無い。
 
 script=$HOME/.config/rex/tabs.lua
 state=${TMPDIR:-/tmp/}rex-tabs
+# 元のタブ名は、Mac を再起動したあとも要る。TMPDIR の中は消される。
+names=${XDG_STATE_HOME:-$HOME/.local/state}/rex-tabs/names.json
 watch=(rex --autostart=false do $script --all)
 
 # Rex の起動中に呼ばれると、まだサーバーに繋がらない。
@@ -18,4 +20,5 @@ done
 pkill -f "^$watch"
 
 # 設定が続けて読み込まれると、ここまで同時に進むものがある。ロックを取れた 1 つだけが動く。
-exec lockf -kst 10 $state.lock $watch "$@" >>| $state.log 2>&1
+mkdir -p ${names:h}
+exec lockf -kst 10 $state.lock $watch names=$names "$@" >>| $state.log 2>&1
