@@ -1,0 +1,10 @@
+# 一覧の実行時間（成功時）と「◯前」の色を、端末の既定の文字色にする
+# 選択中の行は緑にする（AlertError は失敗したコマンドの実行時間とエラー表示にも使われる）
+[theme]
+name = "plain"
+parent = "default"
+
+[colors]
+AlertInfo = "@reset"
+Guidance = "@reset"
+AlertError = "@dark_green"

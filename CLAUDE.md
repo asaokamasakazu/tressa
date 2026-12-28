@@ -22,6 +22,7 @@ make symbolic_links
 ```
 tressa/
 ├── dotfiles/              # Dotfiles to be symlinked to ~/
+│   ├── .atuin/            # Atuin shell history settings and theme (the key and history stay out)
 │   ├── .Brewfile          # Homebrew packages
 │   ├── .claude/           # Claude Code settings
 │   │   ├── CLAUDE.md

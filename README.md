@@ -21,6 +21,7 @@ mise install          # Node.js / pnpm / yarn from ~/.config/mise/config.toml
 
 ```
 dotfiles/           # Configuration files to be symlinked
+  .atuin/           # Atuin shell history settings and theme (the key and history stay out)
   .Brewfile         # Homebrew packages
   .claude/          # Claude Code settings and statusline script
   .config/mise/     # mise global tool versions (Node.js / pnpm / yarn)
