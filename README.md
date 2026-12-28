@@ -28,6 +28,7 @@ dotfiles/           # Configuration files to be symlinked
   .config/rex/      # Rex terminal key bindings, file tree, diff totals and Claude Code session titles on tab names
   .gitconfig        # Git configuration
   .gitignore_global
+  .gnupg/           # gpg-agent settings (pinentry-mac for signed commits)
   .warp/            # Warp terminal settings
   .zprofile         # Zsh login profile
   .zshenv           # Zsh environment variables

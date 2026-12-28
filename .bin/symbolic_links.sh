@@ -33,6 +33,10 @@ link_to_homedir() {
     fi
     if [[ ! -d "$target_dir" ]]; then
       command mkdir -p "$target_dir"
+      # gpg は、~/.gnupg が自分以外にも開いていると、使うたびに警告を出す。
+      if [[ "$target_dir" == "$HOME/.gnupg" ]]; then
+        command chmod 700 "$target_dir"
+      fi
     fi
 
     if [[ -e "$target" && ! -L "$target" ]]; then
