@@ -11,12 +11,22 @@ rex.bind("alt+cmd+right", "client.tab.next")
 rex.bind("shift+cmd+left", "pane.send_key", { key = "shift+home" })
 rex.bind("shift+cmd+right", "pane.send_key", { key = "shift+end" })
 
--- zsh の選択は Rex から見えないので、⌘C はいつものコピーに加えて、入力待ちの zsh にも知らせる。
--- 知らせには空の貼り付けを使う。何も選んでいない zsh や、選択の設定を読む前から開いている zsh では、何も起きない。
 local TERMINAL = "com.superlogical.terminal"
-local function editing_in_zsh(block_id)
+local function foreground_name(block_id)
   local proc = rex.block.call(TERMINAL, "process", { block_id = block_id })
-  if not proc or not proc.foreground or proc.foreground.name ~= "zsh" then return false end
+  return proc and proc.foreground and proc.foreground.name
+end
+local function write(block_id, data)
+  local _, err = rex.block.call(TERMINAL, "write", { block_id = block_id, data = data })
+  if err ~= nil then error(err, 0) end
+end
+local function ctrl(letter)
+  return string.char(letter:byte() - 96)
+end
+
+-- zsh と micro の選択は Rex から見えないので、⌘C はいつものコピーに加えて、前面のプログラムにも知らせる。
+-- zsh への知らせには空の貼り付けを使う。何も選んでいない zsh や、選択の設定を読む前から開いている zsh では、何も起きない。
+local function accepts_paste(block_id)
   -- 貼り付けを受け付けるのは、コマンドを入力している間だけ。read などで待っている間は、文字として入ってしまう。
   local state = rex.block.call(TERMINAL, "modes", { block_id = block_id })
   for _, mode in ipairs(state and state.modes or {}) do
@@ -26,17 +36,44 @@ local function editing_in_zsh(block_id)
 end
 rex.action{
   name = "copy",
-  title = "コピー (入力中のコマンドの選択も)",
+  title = "コピー (入力中のコマンドや micro の選択も)",
   run = function(ctx)
     rex.client.queue("pane.copy")
     -- 知らせに失敗しても、いつものコピーは止めない。
-    local ok, editing = pcall(editing_in_zsh, ctx.block_id)
-    if ok and editing then
-      pcall(rex.block.call, TERMINAL, "write", { block_id = ctx.block_id, data = "\27[200~\27[201~" })
-    end
+    pcall(function()
+      local name = foreground_name(ctx.block_id)
+      if name == "micro" then
+        write(ctx.block_id, ctrl("c"))
+      elseif name == "zsh" and accepts_paste(ctx.block_id) then
+        write(ctx.block_id, "\27[200~\27[201~")
+      end
+    end)
   end,
 }
 rex.bind("cmd+c", "copy")
+
+-- micro は ctrl で操作するので、⌘ のキーを ctrl にして送る。
+-- micro が前面のときに限るのは、ほかのプログラムでは ctrl+s が出力を止め、ctrl+z がプログラムを止めるため。
+local function micro_key(name, title, key, otherwise)
+  rex.action{
+    name = name,
+    title = title,
+    run = function(ctx)
+      if foreground_name(ctx.block_id) == "micro" then
+        write(ctx.block_id, key)
+      elseif otherwise then
+        rex.client.queue(otherwise)
+      end
+    end,
+  }
+  return name
+end
+rex.bind("cmd+s", micro_key("save", "保存 (micro)", ctrl("s")))
+rex.bind("cmd+z", micro_key("undo", "取り消し (micro)", ctrl("z")))
+rex.bind("shift+cmd+z", micro_key("redo", "やり直し (micro)", ctrl("y")))
+rex.bind("cmd+x", micro_key("cut", "切り取り (micro)", ctrl("x")))
+-- キーを割り当てると、アプリが元から持つ全選択は呼ばれなくなるので、micro 以外では明示して呼ぶ。
+rex.bind("cmd+a", micro_key("select_all", "すべてを選択 (micro ではファイル全体)", ctrl("a"), "pane.select_all"))
 
 require("tree")
 rex.bind("cmd+e", "tree")
