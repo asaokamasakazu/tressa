@@ -24,6 +24,7 @@ dotfiles/           # Configuration files to be symlinked
   .atuin/           # Atuin shell history settings and theme (the key and history stay out)
   .Brewfile         # Homebrew packages
   .claude/          # Claude Code settings and statusline script
+  .config/micro/    # micro editor settings and key bindings
   .config/mise/     # mise global tool versions (Node.js / pnpm / yarn)
   .config/rex/      # Rex terminal key bindings, file tree, diff totals and Claude Code session titles on tab names
   .gitconfig        # Git configuration
