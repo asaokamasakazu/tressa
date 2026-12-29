@@ -42,6 +42,8 @@ brew "go"
 brew "herdr"
 # Mac App Store command-line interface
 brew "mas"
+# Modern and intuitive terminal-based text editor
+brew "micro"
 # Polyglot runtime manager (asdf rust clone)
 brew "mise"
 # Pinentry for GPG on Mac

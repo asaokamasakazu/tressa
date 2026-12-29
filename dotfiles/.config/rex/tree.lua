@@ -93,7 +93,8 @@ local function open(ctx, args)
       side = "after",
       ratio = 0.5,
       focus = true,
-      layout = shell(args.open:match("[^/]+$"), { "less", "-c", "-N", "--", args.open }, args.dir),
+      -- ./ を付けないと、micro は「+12」のような名前を、開く位置の指定として読む。
+      layout = shell(args.open:match("[^/]+$"), { "micro", "./" .. args.open }, args.dir),
     })
   end)
   if not opened then
