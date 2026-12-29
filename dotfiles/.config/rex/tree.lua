@@ -70,7 +70,7 @@ local function toggle(ctx)
   if dir == nil then error("このペインのディレクトリが分かりません", 0) end
   ok(rex.session.new_layer{
     window_id = win.window_id,
-    bounds = { 0.09, 0.05, 0.82, 0.88 },
+    bounds = { 0.03, 0.05, 0.94, 0.88 },
     focus = true,
     layout = shell(LABEL, { "env", "REX_TREE_FLOAT=1", COMMAND }, dir),
   })
